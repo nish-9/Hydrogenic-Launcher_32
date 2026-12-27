@@ -1,0 +1,102 @@
+name: Build Hydrogenic Launcher (32-bit)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Get logo
+        uses: actions/checkout@v4
+        with:
+          path: kit
+
+      - name: Get Zalith Launcher 1 source
+        uses: actions/checkout@v4
+        with:
+          repository: ZalithLauncher/ZalithLauncher
+          ref: ed8a5c873b25f19d08aef5bdfc1084fd9aff836c
+          path: src
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Rebrand to Hydrogenic Launcher
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install pillow
+          cat > rebrand.py <<'PY'
+          import pathlib
+          from PIL import Image, ImageDraw
+
+          root = pathlib.Path("src/ZalithLauncher")
+          res = root / "src/main/res"
+
+          def swap(path, old, new):
+              text = path.read_text(encoding="utf-8")
+              assert old in text, f"not found in {path}: {old}"
+              path.write_text(text.replace(old, new), encoding="utf-8")
+
+          props = root / "gradle.properties"
+          swap(props, "launcher_name=ZalithLauncher", "launcher_name=HydrogenicLauncher")
+          swap(props, "launcher_app_name=Zalith Launcher", "launcher_app_name=Hydrogenic Launcher")
+
+          gradle = root / "build.gradle.kts"
+          swap(gradle, "applicationId = nameId", 'applicationId = "com.hydrogenic.launcher"')
+          swap(gradle, '"$nameId.storage_provider"', '"com.hydrogenic.launcher.storage_provider"')
+          swap(gradle, 'signingConfig = signingConfigs.getByName("releaseBuild")',
+                       'signingConfig = signingConfigs.getByName("customDebug")')
+          swap(gradle, 'listOf("jre-8", "jre-17", "jre-21")',
+                       'listOf("jre-8", "jre-17", "jre-21", "jre-25")')
+
+          logo = Image.open("kit/logo.jpg").convert("RGB").resize((1600, 1600))
+          tile = logo.crop((402, 266, 1198, 1062)).convert("RGBA")
+          navy = tile.getpixel((60, 400))
+          mask = Image.new("L", tile.size, 0)
+          ImageDraw.Draw(mask).rounded_rectangle((3, 3, 792, 792), radius=150, fill=255)
+          rounded = tile.copy()
+          rounded.putalpha(mask)
+          flat = Image.new("RGBA", tile.size, navy)
+          flat.paste(rounded, (0, 0), rounded)
+
+          for density, scale in {"mdpi": 1, "hdpi": 1.5, "xhdpi": 2, "xxhdpi": 3, "xxxhdpi": 4}.items():
+              folder = res / f"mipmap-{density}"
+              size, canvas = int(48 * scale), int(108 * scale)
+              for name in ("ic_launcher.png", "ic_launcher_round.png"):
+                  rounded.resize((size, size), Image.LANCZOS).save(folder / name)
+              inner = int(canvas * 0.63)
+              front = Image.new("RGBA", (canvas, canvas), navy)
+              front.paste(flat.resize((inner, inner), Image.LANCZOS), ((canvas - inner) // 2,) * 2)
+              front.save(folder / "ic_launcher_foreground.png")
+
+          (res / "drawable/ic_launcher_background.xml").write_text(
+              '<shape xmlns:android="http://schemas.android.com/apk/res/android">\n'
+              '    <solid android:color="#%02X%02X%02X" />\n</shape>\n' % navy[:3])
+          rounded.resize((256, 256), Image.LANCZOS).save(res / "drawable/ic_pojav_full.webp", lossless=True)
+          logo.crop((160, 1110, 1440, 1360)).save(res / "drawable/app_name_title.png")
+          print("Rebrand done")
+          PY
+          venv/bin/python rebrand.py
+
+      - name: Build APK
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          mkdir -p out
+          ./gradlew jre_lwjgl3glfw:build --no-daemon
+          ./gradlew ZalithLauncher:assembleRelease -Darch=arm --no-daemon
+
+      - name: Check it is 32-bit only
+        run: |
+          APK=$(ls src/ZalithLauncher/build/outputs/apk/release/*.apk)
+          unzip -l "$APK" | grep -q 'lib/armeabi-v7a/'
+          ! unzip -l "$APK" | grep -E 'lib/(arm64-v8a|x86|x86_64)/'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HydrogenicLauncher-32bit
+          path: src/ZalithLauncher/build/outputs/apk/release/*.apk
